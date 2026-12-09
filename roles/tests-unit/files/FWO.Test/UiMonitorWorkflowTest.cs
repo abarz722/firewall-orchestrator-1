@@ -640,6 +640,168 @@ namespace FWO.Test
         }
 
         [Test]
+        public async Task RefreshTickets_ReloadsRenderedTableAndClearsProgress()
+        {
+            MonitorWorkflowApiConn apiConn = new() { Tickets = CreateTickets(kPageSize + 5) };
+            await using BunitContext context = CreatePageContext(apiConn);
+            IRenderedComponent<MonitorWorkflow> page = RenderPage(context);
+            int previousQueries = apiConn.Variables.Count(query => query.Query == RequestQueries.getFullTicketsPaged);
+
+            await page.InvokeAsync(() => (Task)GetPrivateMethod("RefreshTickets").Invoke(page.Instance, null)!);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(apiConn.Variables.Count(query => query.Query == RequestQueries.getFullTicketsPaged), Is.GreaterThan(previousQueries));
+                Assert.That(GetPrivateProperty<bool>(page.Instance, "WorkInProgress"), Is.False);
+            });
+        }
+
+        [Test]
+        public async Task InitialStateQueryFailure_ReportsErrorAndCompletesInitialization()
+        {
+            MonitorWorkflowApiConn apiConn = new() { ThrowOnStateQuery = true };
+            MonitorWorkflow component = CreateComponent(apiConn);
+            Exception? error = null;
+            SetProperty(component, "DisplayMessageInUi", (Action<Exception?, string, string, bool>)((exception, _, _, _) => error = exception));
+
+            await (Task)GetPrivateMethod("OnInitializedAsync").Invoke(component, null)!;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(error, Is.TypeOf<InvalidOperationException>());
+                Assert.That(GetPrivateField<bool>(component, "InitComplete"), Is.True);
+            });
+        }
+
+        [Test]
+        public async Task PendingInitialization_ShowsLoadingUntilStatesArrive()
+        {
+            TaskCompletionSource<List<WfState>> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            MonitorWorkflowApiConn apiConn = new() { PendingStates = pending };
+            await using BunitContext context = CreatePageContext(apiConn);
+            IRenderedComponent<CascadingAuthenticationState> root = context.Render<CascadingAuthenticationState>(parameters =>
+                parameters.AddChildContent<MonitorWorkflow>());
+            IRenderedComponent<MonitorWorkflow> page = root.FindComponent<MonitorWorkflow>();
+
+            Assert.That(page.Markup, Does.Contain("Loading"));
+            pending.SetResult(apiConn.States);
+            page.WaitForAssertion(() => Assert.That(GetPrivateField<bool>(page.Instance, "InitComplete"), Is.True));
+        }
+
+        [Test]
+        public async Task AutoCreateFailure_ReportsErrorAndClearsSelection()
+        {
+            MonitorWorkflow component = CreateComponent(new MonitorWorkflowApiConn());
+            SetPrivateField(component, "selectedAutoCreateTicket", new WfTicket { Id = 1 });
+            SetPrivateField(component, "selectedAutoCreateReqTask", new WfReqTask { Id = 2 });
+            SetPrivateField<WfHandler>(component, "wfHandler", null!);
+            Exception? error = null;
+            SetProperty(component, "DisplayMessageInUi", (Action<Exception?, string, string, bool>)((exception, _, _, _) => error = exception));
+
+            await (Task)GetPrivateMethod("ConfirmAutoCreateImplementationTasks").Invoke(component, null)!;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(error, Is.TypeOf<NullReferenceException>());
+                Assert.That(GetPrivateField<WfTicket?>(component, "selectedAutoCreateTicket"), Is.Null);
+                Assert.That(GetPrivateField<WfReqTask?>(component, "selectedAutoCreateReqTask"), Is.Null);
+                Assert.That(GetPrivateProperty<bool>(component, "WorkInProgress"), Is.False);
+            });
+        }
+
+        [TestCase(WfObjectScopes.Ticket)]
+        [TestCase(WfObjectScopes.RequestTask)]
+        [TestCase(WfObjectScopes.ImplementationTask)]
+        [TestCase(WfObjectScopes.Approval)]
+        public async Task StateChangeFailure_ReportsErrorAndClearsProgress(WfObjectScopes scope)
+        {
+            MonitorWorkflow component = CreateComponent(new MonitorWorkflowApiConn());
+            SetPrivateField(component, "selectedTicket", new WfTicket { Id = 1 });
+            SetPrivateField(component, "selectedReqTask", new WfReqTask { Id = 2 });
+            SetPrivateField(component, "selectedImplTask", new WfImplTask { Id = 3 });
+            SetPrivateField(component, "selectedApproval", new WfApproval { Id = 4 });
+            SetPrivateField(component, "selectedScope", scope);
+            SetPrivateField<WfHandler>(component, "wfHandler", null!);
+            Exception? error = null;
+            SetProperty(component, "DisplayMessageInUi", (Action<Exception?, string, string, bool>)((exception, _, _, _) => error = exception));
+
+            await (Task)GetPrivateMethod("ApplyStateChange").Invoke(component, null)!;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(error, Is.TypeOf<NullReferenceException>());
+                Assert.That(GetPrivateProperty<bool>(component, "WorkInProgress"), Is.False);
+                Assert.That(GetPrivateField<WfTicket?>(component, "selectedTicket"), Is.Not.Null);
+            });
+        }
+
+        [Test]
+        public async Task StateChangeWithoutScope_ClosesDialogAndRefreshesTable()
+        {
+            MonitorWorkflowApiConn apiConn = new() { Tickets = CreateTickets(kPageSize + 5) };
+            await using BunitContext context = CreatePageContext(apiConn);
+            IRenderedComponent<MonitorWorkflow> page = RenderPage(context);
+            int previousQueries = apiConn.Variables.Count(query => query.Query == RequestQueries.getFullTicketsPaged);
+            SetPrivateField(page.Instance, "selectedTicket", new WfTicket { Id = 1 });
+            SetPrivateField(page.Instance, "selectedScope", WfObjectScopes.None);
+            SetPrivateField(page.Instance, "showStateDialog", true);
+
+            await page.InvokeAsync(() => (Task)GetPrivateMethod("ApplyStateChange").Invoke(page.Instance, null)!);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(GetPrivateField<WfTicket?>(page.Instance, "selectedTicket"), Is.Null);
+                Assert.That(GetPrivateField<bool>(page.Instance, "showStateDialog"), Is.False);
+                Assert.That(GetPrivateProperty<bool>(page.Instance, "WorkInProgress"), Is.False);
+                Assert.That(apiConn.Variables.Count(query => query.Query == RequestQueries.getFullTicketsPaged), Is.GreaterThan(previousQueries));
+            });
+        }
+
+        [Test]
+        public async Task RenderedOpenActions_CompleteAndShowDialogs()
+        {
+            MonitorWorkflowApiConn apiConn = new() { Tickets = CreateTickets(kPageSize + 5) };
+            await using BunitContext context = CreatePageContext(apiConn);
+            IRenderedComponent<MonitorWorkflow> page = RenderPage(context);
+            WfTicket ticket = new() { Id = 1, StateId = 1, Title = "Ticket" };
+            WfReqTask reqTask = new() { Id = 2, StateId = 2, Title = "Request" };
+            WfImplTask implTask = new() { Id = 3, StateId = 3, Title = "Implementation" };
+            WfApproval approval = new() { Id = 4, StateId = 4 };
+
+            await page.InvokeAsync(() => (Task)GetPrivateMethod("OpenTicketStateChange").Invoke(page.Instance, [ticket])!);
+            await page.InvokeAsync(() => (Task)GetPrivateMethod("OpenReqTaskStateChange").Invoke(page.Instance, [ticket, reqTask])!);
+            await page.InvokeAsync(() => (Task)GetPrivateMethod("OpenImplTaskStateChange").Invoke(page.Instance, [ticket, reqTask, implTask])!);
+            await page.InvokeAsync(() => (Task)GetPrivateMethod("OpenApprovalStateChange").Invoke(page.Instance, [ticket, reqTask, approval])!);
+            await page.InvokeAsync(() => (Task)GetPrivateMethod("AutoCreateImplementationTasks").Invoke(page.Instance, [ticket, reqTask])!);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(GetPrivateField<WfObjectScopes>(page.Instance, "selectedScope"), Is.EqualTo(WfObjectScopes.Approval));
+                Assert.That(GetPrivateProperty<bool>(page.Instance, "ConfirmAutoCreateImplTasksDisplay"), Is.True);
+            });
+        }
+
+        [TestCase(WfObjectScopes.RequestTask)]
+        [TestCase(WfObjectScopes.ImplementationTask)]
+        [TestCase(WfObjectScopes.Approval)]
+        public async Task StateChangeWithoutRequiredChild_SkipsMutation(WfObjectScopes scope)
+        {
+            MonitorWorkflowApiConn apiConn = new() { Tickets = CreateTickets(kPageSize + 5) };
+            await using BunitContext context = CreatePageContext(apiConn);
+            IRenderedComponent<MonitorWorkflow> page = RenderPage(context);
+            SetPrivateField(page.Instance, "selectedTicket", new WfTicket { Id = 1 });
+            SetPrivateField(page.Instance, "selectedScope", scope);
+
+            await page.InvokeAsync(() => (Task)GetPrivateMethod("ApplyStateChange").Invoke(page.Instance, null)!);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(GetPrivateField<WfTicket?>(page.Instance, "selectedTicket"), Is.Null);
+                Assert.That(GetPrivateProperty<bool>(page.Instance, "WorkInProgress"), Is.False);
+            });
+        }
+
+        [Test]
         public async Task ConfirmAutoCreateImplementationTasks_CreatesTasksAndRefreshesTickets()
         {
             WfReqTask reqTask = new()
@@ -955,6 +1117,8 @@ namespace FWO.Test
         public List<Device> Devices { get; set; } = [];
         public List<FwoOwner> Owners { get; set; } = [];
         public bool ThrowOnTicketQuery { get; set; }
+        public bool ThrowOnStateQuery { get; set; }
+        public TaskCompletionSource<List<WfState>>? PendingStates { get; set; }
 
         public override Task<QueryResponseType> SendQueryAsync<QueryResponseType>(string query, object? variables = null, string? operationName = null, QueryChunkingOptions? chunkingOptions = null)
         {
@@ -965,6 +1129,14 @@ namespace FWO.Test
 
             if (typeof(QueryResponseType) == typeof(List<WfState>) && query == RequestQueries.getStates)
             {
+                if (ThrowOnStateQuery)
+                {
+                    throw new InvalidOperationException("state query failed");
+                }
+                if (PendingStates != null)
+                {
+                    return (Task<QueryResponseType>)(object)PendingStates.Task;
+                }
                 return Task.FromResult((QueryResponseType)(object)States);
             }
             if (typeof(QueryResponseType) == typeof(List<WorkflowConfiguration>) && query == RequestQueries.getActiveStateMatrixConfiguration)

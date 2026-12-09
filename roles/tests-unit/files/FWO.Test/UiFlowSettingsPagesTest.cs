@@ -126,6 +126,10 @@ namespace FWO.Test
 
         private static readonly List<string> kBulkVisibilityButtonKeys = ["show_in_request_module", "disable"];
         private static readonly List<string> kGeneralWriteButtonKeys = ["save", "recalculate_flow_names", "reset_flow_db"];
+        internal static readonly string[] expected = new[]
+            {
+                "Network name", "Network group name", "Service name", "Service group name", "Time name"
+            };
 
         private static List<IElement> FindButtons<TComponent>(IRenderedComponent<TComponent> component, List<string> textKeys)
             where TComponent : Microsoft.AspNetCore.Components.IComponent
@@ -985,6 +989,664 @@ namespace FWO.Test
             component.WaitForAssertion(() => Assert.That(component.FindAll("tr.table-warning"), Is.Empty));
         }
 
+        [TestCase("network-groups")]
+        [TestCase("service-groups")]
+        [TestCase("service-objects")]
+        [TestCase("time-objects")]
+        public async Task FlowCatalogPage_EditAndVisibilityActions_PersistChanges(string page)
+        {
+            await using BunitContext context = CreateContext(out FlowSettingsPagesTestApiConn apiConnection);
+
+            switch (page)
+            {
+                case "network-groups":
+                    await ExerciseCatalogActions<SettingsFlowNetworkGroups>(context, apiConnection,
+                        new("flowNwGroups", "EditNwGroup", "EditFlowNwGroup", "SaveNwGroup",
+                            "SetShowInRequestModuleForGroups", FlowMutations.updateFlowNwGroup));
+                    break;
+                case "service-groups":
+                    await ExerciseCatalogActions<SettingsFlowServiceGroups>(context, apiConnection,
+                        new("flowSvcGroups", "EditSvcGroup", "EditFlowSvcGroup", "SaveSvcGroup",
+                            "SetShowInRequestModuleForGroups", FlowMutations.updateFlowSvcGroup));
+                    break;
+                case "service-objects":
+                    await ExerciseCatalogActions<SettingsFlowServiceObjects>(context, apiConnection,
+                        new("flowSvcObjects", "EditSvcObject", "EditFlowSvcObject", "SaveSvcObject",
+                            "SetShowInRequestModuleForObjects", FlowMutations.updateFlowSvcObject));
+                    break;
+                case "time-objects":
+                    await ExerciseCatalogActions<SettingsFlowTimeObjects>(context, apiConnection,
+                        new("flowTimeObjects", "EditTimeObject", "EditFlowTimeObject", "SaveTimeObject",
+                            "SetShowInRequestModuleForObjects", FlowMutations.updateFlowTimeObject));
+                    break;
+            }
+        }
+
+        private sealed record CatalogActionSpec(string CatalogField, string EditMethod, string EditorField,
+            string SaveMethod, string VisibilityMethod, string UpdateMutation);
+
+        private sealed record CatalogFailureSpec(string CatalogQuery, string MappingMutation, string CandidatesField);
+
+        private static async Task ExerciseCatalogActions<TComponent>(BunitContext context, FlowSettingsPagesTestApiConn apiConnection,
+            CatalogActionSpec spec)
+            where TComponent : Microsoft.AspNetCore.Components.IComponent
+        {
+            IRenderedComponent<TComponent> component = RenderPage<TComponent>(context);
+            object catalog = GetMember(component.Instance, spec.CatalogField)!;
+            object flowObject = ((System.Collections.IEnumerable)catalog).Cast<object>().First();
+            List<(string Title, string Message, bool IsError)> messages = [];
+            SetMember(component.Instance, "DisplayMessageInUi", new Action<Exception?, string, string, bool>((exception, title, message, isError) =>
+                messages.Add((title, exception?.Message ?? message, isError))));
+
+            await InvokePageMethod(component, spec.EditMethod, flowObject);
+            component.Render();
+            Assert.That(component.FindAll("input.form-control.form-control-sm"), Is.Not.Empty);
+            object editor = GetMember(component.Instance, spec.EditorField)!;
+            editor.GetType().GetProperty("Name")!.SetValue(editor, " ");
+            await InvokePageMethod(component, spec.SaveMethod);
+            Assert.That(messages, Has.Some.Matches<(string Title, string Message, bool IsError)>(message => message.IsError));
+            Assert.That(apiConnection.Queries, Does.Not.Contain(spec.UpdateMutation));
+
+            editor.GetType().GetProperty("Name")!.SetValue(editor, "Updated name");
+            await InvokePageMethod(component, spec.SaveMethod);
+            Assert.That(apiConnection.Queries, Does.Contain(spec.UpdateMutation));
+
+            object emptyCatalog = Activator.CreateInstance(catalog.GetType())!;
+            int previousUpdates = apiConnection.Queries.Count(query => query == spec.UpdateMutation);
+            await InvokePageMethod(component, spec.VisibilityMethod, emptyCatalog, false);
+            Assert.That(apiConnection.Queries.Count(query => query == spec.UpdateMutation), Is.EqualTo(previousUpdates));
+
+            await InvokePageMethod(component, spec.VisibilityMethod, catalog, false);
+            Assert.That(apiConnection.Queries.Count(query => query == spec.UpdateMutation), Is.GreaterThanOrEqualTo(2));
+
+            apiConnection.FailingQuery = spec.UpdateMutation;
+            await InvokePageMethod(component, spec.VisibilityMethod, catalog, false);
+            Assert.That(messages[^1].IsError, Is.True);
+            Assert.That(messages[^1].Message, Does.Contain("Simulated failure"));
+            apiConnection.FailingQuery = null;
+        }
+
+        [TestCase("network-groups")]
+        [TestCase("service-groups")]
+        [TestCase("time-objects")]
+        public async Task FlowCatalogPage_BackfillsMissingNameAfterDuplicateSelection(string page)
+        {
+            await using BunitContext context = CreateContext(out FlowSettingsPagesTestApiConn apiConnection);
+
+            switch (page)
+            {
+                case "network-groups":
+                    await ExerciseDuplicateNameBackfill<SettingsFlowNetworkGroups>(context, apiConnection,
+                        "flowNwGroups", "BackfillMissingFlowNwGroupName", FlowMutations.updateFlowNwGroup);
+                    break;
+                case "service-groups":
+                    await ExerciseDuplicateNameBackfill<SettingsFlowServiceGroups>(context, apiConnection,
+                        "flowSvcGroups", "BackfillMissingFlowSvcGroupName", FlowMutations.updateFlowSvcGroup);
+                    break;
+                case "time-objects":
+                    await ExerciseDuplicateNameBackfill<SettingsFlowTimeObjects>(context, apiConnection,
+                        "flowTimeObjects", "BackfillMissingFlowTimeObjectName", FlowMutations.updateFlowTimeObject);
+                    break;
+            }
+        }
+
+        private static async Task ExerciseDuplicateNameBackfill<TComponent>(BunitContext context, FlowSettingsPagesTestApiConn apiConnection,
+            string catalogField, string backfillMethod, string updateMutation)
+            where TComponent : Microsoft.AspNetCore.Components.IComponent
+        {
+            IRenderedComponent<TComponent> component = RenderPage<TComponent>(context);
+            object duplicateGroup = ((System.Collections.IEnumerable)GetMember(component.Instance, "duplicateGroups")!).Cast<object>().First();
+            object original = ((System.Collections.IEnumerable)GetMember(component.Instance, catalogField)!).Cast<object>().First();
+            object unnamed = Activator.CreateInstance(original.GetType())!;
+            original.GetType().GetProperty("Id")!.SetValue(unnamed, original.GetType().GetProperty("Id")!.GetValue(original));
+            original.GetType().GetProperty("Name")!.SetValue(unnamed, "");
+            object catalog = Activator.CreateInstance(GetMember(component.Instance, catalogField)!.GetType())!;
+            ((System.Collections.IList)catalog).Add(unnamed);
+            SetMember(component.Instance, catalogField, catalog);
+
+            await InvokePageMethod(component, backfillMethod, "Candidate name");
+            Assert.That(apiConnection.Queries, Does.Not.Contain(updateMutation));
+            await InvokePageMethod(component, "OpenDuplicateResolver", duplicateGroup);
+            component.Render();
+            await InvokePageMethod(component, backfillMethod, "Candidate name");
+
+            Assert.That(apiConnection.Queries, Does.Contain(updateMutation));
+            object updated = ((System.Collections.IEnumerable)GetMember(component.Instance, catalogField)!).Cast<object>().First();
+            Assert.That(updated.GetType().GetProperty("Name")!.GetValue(updated), Is.EqualTo("Candidate name"));
+            await InvokePageMethod(component, "CloseDuplicateResolver");
+            Assert.That(GetMember(component.Instance, "SelectedDuplicateGroup"), Is.Null);
+        }
+
+        [TestCase("network-groups")]
+        [TestCase("service-groups")]
+        [TestCase("service-objects")]
+        [TestCase("time-objects")]
+        public async Task FlowCatalogPage_FailedRequests_ReportErrors(string page)
+        {
+            await using BunitContext context = CreateContext(out FlowSettingsPagesTestApiConn apiConnection);
+
+            switch (page)
+            {
+                case "network-groups":
+                    await ExerciseCatalogFailures<SettingsFlowNetworkGroups>(context, apiConnection,
+                        new("flowNwGroups", "EditNwGroup", "EditFlowNwGroup", "SaveNwGroup",
+                            "SetShowInRequestModuleForGroups", FlowMutations.updateFlowNwGroup),
+                        new(FlowQueries.getFlowAddressGroups, FlowMutations.upsertFlowNwGroupMapping, "Objects"));
+                    break;
+                case "service-groups":
+                    await ExerciseCatalogFailures<SettingsFlowServiceGroups>(context, apiConnection,
+                        new("flowSvcGroups", "EditSvcGroup", "EditFlowSvcGroup", "SaveSvcGroup",
+                            "SetShowInRequestModuleForGroups", FlowMutations.updateFlowSvcGroup),
+                        new(FlowQueries.getFlowServiceGroups, FlowMutations.upsertFlowSvcGroupMapping, "Services"));
+                    break;
+                case "service-objects":
+                    await ExerciseCatalogFailures<SettingsFlowServiceObjects>(context, apiConnection,
+                        new("flowSvcObjects", "EditSvcObject", "EditFlowSvcObject", "SaveSvcObject",
+                            "SetShowInRequestModuleForObjects", FlowMutations.updateFlowSvcObject),
+                        new(FlowQueries.getFlowServiceObjects, FlowMutations.upsertFlowSvcObjectMapping, "Services"));
+                    break;
+                case "time-objects":
+                    await ExerciseCatalogFailures<SettingsFlowTimeObjects>(context, apiConnection,
+                        new("flowTimeObjects", "EditTimeObject", "EditFlowTimeObject", "SaveTimeObject",
+                            "SetShowInRequestModuleForObjects", FlowMutations.updateFlowTimeObject),
+                        new(FlowQueries.getFlowTimeObjects, FlowMutations.upsertFlowTimeObjectMapping, "TimeObjects"));
+                    break;
+            }
+        }
+
+        private static async Task ExerciseCatalogFailures<TComponent>(BunitContext context, FlowSettingsPagesTestApiConn apiConnection,
+            CatalogActionSpec actionSpec, CatalogFailureSpec failureSpec)
+            where TComponent : Microsoft.AspNetCore.Components.IComponent
+        {
+            IRenderedComponent<TComponent> component = RenderPage<TComponent>(context);
+            List<(string Title, string Message, bool IsError)> messages = [];
+            SetMember(component.Instance, "DisplayMessageInUi", new Action<Exception?, string, string, bool>((exception, title, message, isError) =>
+                messages.Add((title, exception?.Message ?? message, isError))));
+            object flowObject = ((System.Collections.IEnumerable)GetMember(component.Instance, actionSpec.CatalogField)!).Cast<object>().First();
+            object duplicateGroup = ((System.Collections.IEnumerable)GetMember(component.Instance, "duplicateGroups")!).Cast<object>().First();
+            object candidate = ((System.Collections.IEnumerable)GetMember(duplicateGroup, failureSpec.CandidatesField)!).Cast<object>().First();
+
+            await InvokePageMethod(component, "ResolveDuplicateMapping", candidate);
+            Assert.That(apiConnection.Queries, Does.Not.Contain(failureSpec.MappingMutation));
+            await InvokePageMethod(component, "OpenDuplicateResolver", duplicateGroup);
+            component.Render();
+            apiConnection.FailingQuery = failureSpec.MappingMutation;
+            await InvokePageMethod(component, "ResolveDuplicateMapping", candidate);
+            Assert.That(messages[^1].IsError, Is.True);
+            await InvokePageMethod(component, "CloseDuplicateResolver");
+
+            await InvokePageMethod(component, actionSpec.EditMethod, flowObject);
+            object editor = GetMember(component.Instance, actionSpec.EditorField)!;
+            editor.GetType().GetProperty("Name")!.SetValue(editor, "Failure case");
+            apiConnection.FailingQuery = actionSpec.UpdateMutation;
+            await InvokePageMethod(component, actionSpec.SaveMethod);
+            Assert.That(messages[^1].Message, Does.Contain("Simulated failure"));
+            await InvokePageMethod(component, "CloseEditor");
+
+            apiConnection.FailingQuery = failureSpec.CatalogQuery;
+            await InvokePageMethod(component, "Refresh");
+            Assert.That(messages[^1].IsError, Is.True);
+            Assert.That(GetMember(component.Instance, "workInProgress"), Is.False);
+        }
+
+        [Test]
+        public async Task FlowGeneralPage_BackfillAndRecalculateNames_UpdateEveryCatalog()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection);
+            IRenderedComponent<SettingsFlowGeneral> component = RenderPage<SettingsFlowGeneral>(context);
+
+            List<FlowNwObject> networkObjects = [new() { Id = 501, Name = "", IpStart = "192.0.2.1", IpEnd = "192.0.2.2" }];
+            List<FlowNwGroup> networkGroups = [new() { Id = 502, Name = "" }];
+            List<FlowSvcObject> serviceObjects = [new() { Id = 503, Name = "", ProtoId = 6, PortStart = 80, PortEnd = 80 }];
+            List<FlowSvcGroup> serviceGroups = [new() { Id = 504, Name = "" }];
+            List<FlowTimeObject> timeObjects = [new() { Id = 505, Name = "" }];
+            Management management = new()
+            {
+                Id = 10,
+                Name = "Ranking source",
+                Objects =
+                [
+                    new NetworkObject { Id = 1, Name = "Network name", FlowNetworkObjectId = 501 },
+                    new NetworkObject { Id = 2, Name = "Network group name", FlowNetworkGroupId = 502 }
+                ],
+                Services =
+                [
+                    new NetworkService { Id = 3, Name = "Service name", FlowServiceObjectId = 503 },
+                    new NetworkService { Id = 4, Name = "Service group name", FlowServiceGroupId = 504 }
+                ],
+                TimeObjects = [new TimeObject { Id = 5, Name = "Time name", FlowTimeObjectId = 505 }]
+            };
+
+            SetMember(component.Instance, "flowNwObjects", networkObjects);
+            SetMember(component.Instance, "flowNwGroups", networkGroups);
+            SetMember(component.Instance, "flowSvcObjects", serviceObjects);
+            SetMember(component.Instance, "flowSvcGroups", serviceGroups);
+            SetMember(component.Instance, "flowTimeObjects", timeObjects);
+            SetMember(component.Instance, "namingNetworkObjectManagements", new List<Management> { management });
+            SetMember(component.Instance, "namingNetworkGroupManagements", new List<Management> { management });
+            SetMember(component.Instance, "namingServiceManagements", new List<Management> { management });
+            SetMember(component.Instance, "namingTimeManagements", new List<Management> { management });
+
+            List<int> ranking = [10];
+            await InvokePageMethod(component, "BackfillMissingNamesAsync", ranking);
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.updateFlowNwObjects));
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.updateFlowNwGroups));
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.updateFlowSvcObjects));
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.updateFlowSvcGroups));
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.updateFlowTimeObjects));
+            Assert.That(apiConnection.UpdatedFlowObjectNames, Is.EquivalentTo(expected));
+
+            management.Objects[0].Name = "Renamed network";
+            management.Objects[1].Name = "Renamed network group";
+            management.Services[0].Name = "Renamed service";
+            management.Services[1].Name = "Renamed service group";
+            management.TimeObjects[0].Name = "Renamed time";
+            await InvokePageMethod(component, "RecalculateNamesAsync", ranking);
+            Assert.That(apiConnection.UpdatedFlowObjectNames, Does.Contain("Renamed time"));
+            Assert.That(((List<FlowNwObject>)GetMember(component.Instance, "flowNwObjects")!)[0].Name, Is.EqualTo("Renamed network"));
+            Assert.That(((List<FlowSvcGroup>)GetMember(component.Instance, "flowSvcGroups")!)[0].Name, Is.EqualTo("Renamed service group"));
+
+            int previousUpdates = apiConnection.UpdatedFlowObjectNames.Count;
+            await InvokePageMethod(component, "BackfillMissingNamesAsync", ranking);
+            await InvokePageMethod(component, "RecalculateNamesAsync", ranking);
+            Assert.That(apiConnection.UpdatedFlowObjectNames, Has.Count.EqualTo(previousUpdates));
+
+            networkObjects = (List<FlowNwObject>)GetMember(component.Instance, "flowNwObjects")!;
+            networkObjects[0].Name = "";
+            apiConnection.BatchAffectedRowsOverride = 0;
+            Assert.ThrowsAsync<InvalidOperationException>(async () => await InvokePageMethod(component, "BackfillMissingNamesAsync", ranking));
+        }
+
+        [Test]
+        public async Task FlowGeneralPage_RankingAndConfirmationActions_UpdateConfiguration()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection);
+            IRenderedComponent<SettingsFlowGeneral> component = RenderPage<SettingsFlowGeneral>(context);
+            List<Management> ranking = (List<Management>)GetMember(component.Instance, "namingManagementRanking")!;
+            Assert.That(ranking, Has.Count.EqualTo(2));
+
+            await InvokePageMethod(component, "MoveNamingManagement", ranking[1], -1);
+            Assert.That(ranking[0].Id, Is.EqualTo(20));
+            await InvokePageMethod(component, "MoveNamingManagement", ranking[0], -1);
+            Assert.That(ranking[0].Id, Is.EqualTo(20));
+
+            await InvokePageMethod(component, "OpenRecalculateConfirm");
+            component.Render();
+            Assert.That(GetMember(component.Instance, "RecalculateConfirmMode"), Is.True);
+            await InvokePageMethod(component, "RecalculateFlowNames");
+            Assert.That(GetMember(component.Instance, "RecalculateConfirmMode"), Is.False);
+            Assert.That(apiConnection.Queries, Does.Contain(ConfigQueries.upsertConfigItems));
+
+            await InvokePageMethod(component, "OpenResetFlowDbConfirm");
+            component.Render();
+            Assert.That(GetMember(component.Instance, "ResetFlowDbConfirmMode"), Is.True);
+            await InvokePageMethod(component, "ResetFlowDb");
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.resetFlowDB));
+            Assert.That(GetMember(component.Instance, "ResetFlowDbConfirmMode"), Is.False);
+        }
+
+        [Test]
+        public async Task FlowGeneralPage_FailedConfigurationActions_ReportErrorsAndClearBusyState()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection);
+            IRenderedComponent<SettingsFlowGeneral> component = RenderPage<SettingsFlowGeneral>(context);
+            ConfigData config = (ConfigData)GetMember(component.Instance, "configData")!;
+
+            SetMember(component.Instance, "configData", null);
+            await InvokePageMethod(component, "SaveNamingSource");
+            await InvokePageMethod(component, "RecalculateFlowNames");
+            await InvokePageMethod(component, "SaveZoneGroupPatterns");
+            SetMember(component.Instance, "configData", config);
+
+            SetMember(component.Instance, "flowNwObjects", new List<FlowNwObject> { new() { Id = 100, Name = "" } });
+            SetMember(component.Instance, "namingNetworkObjectManagements", new List<Management>
+            {
+                new() { Id = 10, Objects = [new NetworkObject { Id = 1, Name = "Candidate", FlowNetworkObjectId = 100 }] }
+            });
+            apiConnection.FailingQuery = FlowMutations.updateFlowNwObjects;
+            await InvokePageMethod(component, "SaveNamingSource");
+            Assert.That(apiConnection.FailedQueries, Does.Contain(FlowMutations.updateFlowNwObjects));
+            Assert.That(GetMember(component.Instance, "workInProgress"), Is.False);
+
+            List<FlowZoneGroupPattern> patterns = GetZoneGroupPatterns(component.Instance);
+            patterns.Add(new FlowZoneGroupPattern { Value = "_test", MatchType = FlowZoneNameMatchType.Suffix });
+            apiConnection.FailingQuery = ConfigQueries.upsertConfigItems;
+            await InvokePageMethod(component, "SaveZoneGroupPatterns");
+            Assert.That(apiConnection.FailedQueries, Does.Contain(ConfigQueries.upsertConfigItems));
+            apiConnection.FailingQuery = FlowMutations.resetFlowDB;
+            await InvokePageMethod(component, "ResetFlowDb");
+            Assert.That(apiConnection.FailedQueries, Does.Contain(FlowMutations.resetFlowDB));
+
+            apiConnection.FailingQuery = FlowQueries.getFlowSelectableManagements;
+            await InvokePageMethod(component, "Refresh");
+            Assert.That(apiConnection.FailedQueries, Does.Contain(FlowQueries.getFlowSelectableManagements));
+            Assert.That(GetMember(component.Instance, "workInProgress"), Is.False);
+        }
+
+        [Test]
+        public async Task FlowGeneralPage_WithoutSettingsRole_DoesNotLoadCatalogs()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection, Roles.Modeller);
+            IRenderedComponent<SettingsFlowGeneral> component = RenderPage<SettingsFlowGeneral>(context);
+
+            Assert.That(apiConnection.Queries, Is.Empty);
+            Assert.That(GetMember(component.Instance, "workInProgress"), Is.False);
+        }
+
+        [Test]
+        public async Task FlowGeneralPage_NullConfigAndManagements_SkipPersistenceAndCandidateLoads()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection);
+            IRenderedComponent<SettingsFlowGeneral> component = RenderPage<SettingsFlowGeneral>(context);
+            SetMember(component.Instance, "namingServiceManagements", new List<Management> { new() { Id = 10 } });
+            SetMember(component.Instance, "namingTimeManagements", new List<Management> { new() { Id = 10 } });
+            int previousQueries = apiConnection.Queries.Count;
+
+            await InvokePageMethod(component, "LoadNamingCandidateManagements", false);
+            Assert.That(apiConnection.Queries, Has.Count.EqualTo(previousQueries));
+
+            SetMember(component.Instance, "configData", null);
+            await InvokePageMethod(component, "SaveNamingManagementRankingAsync");
+            await InvokePageMethod(component, "InitializeNamingManagementRanking");
+            Assert.That(((List<Management>)GetMember(component.Instance, "namingManagementRanking")!), Has.Count.EqualTo(2));
+            Assert.That(apiConnection.Queries, Has.Count.EqualTo(previousQueries));
+
+            SetMember(component.Instance, "selectableManagements", new List<Management>());
+            await InvokePageMethod(component, "LoadNamingCandidateManagements", true);
+            Assert.That(GetMember(component.Instance, "namingNetworkObjectManagements"), Is.Empty);
+            Assert.That(GetMember(component.Instance, "namingNetworkGroupManagements"), Is.Empty);
+            Assert.That(GetMember(component.Instance, "namingServiceManagements"), Is.Empty);
+            Assert.That(GetMember(component.Instance, "namingTimeManagements"), Is.Empty);
+        }
+
+        [Test]
+        public async Task FlowGeneralPage_FailedRecalculationAndValidMatchType_AreHandled()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection);
+            IRenderedComponent<SettingsFlowGeneral> component = RenderPage<SettingsFlowGeneral>(context);
+            SetMember(component.Instance, "flowNwObjects", new List<FlowNwObject> { new() { Id = 100, Name = "" } });
+            SetMember(component.Instance, "namingNetworkObjectManagements", new List<Management>
+            {
+                new() { Id = 10, Objects = [new NetworkObject { Id = 1, Name = "Candidate", FlowNetworkObjectId = 100 }] }
+            });
+            apiConnection.FailingQuery = FlowMutations.updateFlowNwObjects;
+
+            await InvokePageMethod(component, "RecalculateFlowNames");
+            Assert.That(apiConnection.FailedQueries, Does.Contain(FlowMutations.updateFlowNwObjects));
+            Assert.That(GetMember(component.Instance, "workInProgress"), Is.False);
+
+            FlowZoneGroupPattern pattern = new() { MatchType = FlowZoneNameMatchType.Contains };
+            MethodInfo? setMatchType = typeof(SettingsFlowGeneral).GetMethod("SetZoneGroupMatchType", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.That(setMatchType, Is.Not.Null);
+            setMatchType!.Invoke(null, [pattern, nameof(FlowZoneNameMatchType.Suffix)]);
+            Assert.That(pattern.MatchType, Is.EqualTo(FlowZoneNameMatchType.Suffix));
+        }
+
+        [Test]
+        public async Task FlowNetworkObjectsPage_EditingVisibilityAndCustomCreation_PersistChanges()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection);
+            IRenderedComponent<SettingsFlowNetworkObjects> component = RenderPage<SettingsFlowNetworkObjects>(context);
+            List<(string Title, string Message, bool IsError)> messages = [];
+            SetMember(component.Instance, "DisplayMessageInUi", new Action<Exception?, string, string, bool>((exception, title, message, isError) =>
+                messages.Add((title, exception?.Message ?? message, isError))));
+
+            List<FlowNwObject> catalog = (List<FlowNwObject>)GetMember(component.Instance, "flowNwObjects")!;
+            await InvokePageMethod(component, "EditNwObject", catalog[0]);
+            component.Render();
+            Assert.That(component.FindAll("input.form-control.form-control-sm"), Is.Not.Empty);
+            await InvokePageMethod(component, "SaveNwObject");
+            Assert.That(messages[^1].IsError, Is.True);
+            Assert.That(apiConnection.Queries, Does.Not.Contain(FlowMutations.updateFlowNwObject));
+
+            FlowNwObject editor = (FlowNwObject)GetMember(component.Instance, "EditFlowNwObject")!;
+            editor.Name = " Updated network name ";
+            await InvokePageMethod(component, "SaveNwObject");
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.updateFlowNwObject));
+            Assert.That(((List<FlowNwObject>)GetMember(component.Instance, "flowNwObjects")!)[0].Name, Is.EqualTo("Updated network name"));
+            await InvokePageMethod(component, "CloseNwObjectEditor");
+
+            await InvokePageMethod(component, "SetShowInRequestModuleForObjects", new List<FlowNwObject>(), true);
+            await InvokePageMethod(component, "SetShowInRequestModuleForObjects",
+                (List<FlowNwObject>)GetMember(component.Instance, "flowNwObjects")!, true);
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.updateFlowNwObjectVisibility));
+            Assert.That(((List<FlowNwObject>)GetMember(component.Instance, "flowNwObjects")!)[0].ShowInRequestModule, Is.True);
+
+            await InvokePageMethod(component, "OpenCreateCustomObject");
+            component.Render();
+            object selection = ((System.Collections.IEnumerable)GetMember(component.Instance, "customObjectSelections")!).Cast<object>().First();
+            NetworkObject candidate = ((List<NetworkObject>)GetMember(selection, "Candidates")!)[0];
+            SetMember(selection, "SearchText", "candidate");
+            await InvokePageMethod(component, "ClearCustomObjectSearch", selection);
+            Assert.That(GetMember(selection, "SearchText"), Is.EqualTo(""));
+            await InvokePageMethod(component, "SelectCustomObject", selection, candidate);
+            await InvokePageMethod(component, "SaveCustomObject");
+            Assert.That(messages[^1].IsError, Is.True);
+            FlowNwObject newCustomObject = (FlowNwObject)GetMember(component.Instance, "NewCustomFlowNwObject")!;
+            newCustomObject.Name = "Custom network object";
+            await InvokePageMethod(component, "SaveCustomObject");
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.insertFlowNwObject));
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.upsertFlowNwObjectMapping));
+            Assert.That(GetMember(component.Instance, "CreateCustomObjectMode"), Is.False);
+        }
+
+        [Test]
+        public async Task FlowNetworkObjectsPage_FailedActions_ReportErrorsAndClearBusyState()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection);
+            IRenderedComponent<SettingsFlowNetworkObjects> component = RenderPage<SettingsFlowNetworkObjects>(context);
+            List<(string Title, string Message, bool IsError)> messages = [];
+            SetMember(component.Instance, "DisplayMessageInUi", new Action<Exception?, string, string, bool>((exception, title, message, isError) =>
+                messages.Add((title, exception?.Message ?? message, isError))));
+
+            List<FlowNwObject> catalog = (List<FlowNwObject>)GetMember(component.Instance, "flowNwObjects")!;
+            await InvokePageMethod(component, "EditNwObject", catalog[0]);
+            ((FlowNwObject)GetMember(component.Instance, "EditFlowNwObject")!).Name = "Failed edit";
+            apiConnection.FailingQuery = FlowMutations.updateFlowNwObject;
+            await InvokePageMethod(component, "SaveNwObject");
+            Assert.That(messages[^1].Message, Does.Contain("Simulated failure"));
+
+            apiConnection.FailingQuery = FlowMutations.updateFlowNwObjectVisibility;
+            await InvokePageMethod(component, "SetShowInRequestModuleForObjects", catalog, true);
+            Assert.That(messages[^1].IsError, Is.True);
+
+            apiConnection.FailingQuery = null;
+            await InvokePageMethod(component, "OpenCreateCustomObject");
+            ((FlowNwObject)GetMember(component.Instance, "NewCustomFlowNwObject")!).Name = "Missing API result";
+            apiConnection.ReturnEmptyInsertResult = true;
+            await InvokePageMethod(component, "SaveCustomObject");
+            Assert.That(messages[^1].Message, Does.Contain("not returned"));
+            apiConnection.ReturnEmptyInsertResult = false;
+            await InvokePageMethod(component, "CloseCreateCustomObject");
+
+            apiConnection.FailingQuery = FlowQueries.getFlowSelectableManagements;
+            await InvokePageMethod(component, "Refresh");
+            Assert.That(messages[^1].IsError, Is.True);
+            Assert.That(GetMember(component.Instance, "workInProgress"), Is.False);
+        }
+
+        [Test]
+        public async Task FlowNetworkObjectsPage_DuplicateSelection_BackfillsNameAndReportsMappingFailure()
+        {
+            await using BunitContext context = CreateNetworkDuplicateResolverContext(out FlowNetworkObjectsDuplicateResolverApiConn apiConnection);
+            IRenderedComponent<SettingsFlowNetworkObjects> component = RenderPage<SettingsFlowNetworkObjects>(context);
+            List<(string Title, string Message, bool IsError)> messages = [];
+            SetMember(component.Instance, "DisplayMessageInUi", new Action<Exception?, string, string, bool>((exception, title, message, isError) =>
+                messages.Add((title, exception?.Message ?? message, isError))));
+            object duplicateGroup = ((System.Collections.IEnumerable)GetMember(component.Instance, "duplicateGroups")!).Cast<object>().First();
+            NetworkObject candidate = ((List<NetworkObject>)GetMember(duplicateGroup, "Objects")!)[0];
+
+            await InvokePageMethod(component, "ResolveDuplicateMapping", candidate);
+            Assert.That(apiConnection.Queries, Does.Not.Contain(FlowMutations.upsertFlowNwObjectMapping));
+            await InvokePageMethod(component, "BackfillMissingFlowNwObjectName", "Selected network name");
+            Assert.That(apiConnection.Queries, Does.Not.Contain(FlowMutations.updateFlowNwObject));
+
+            SetMember(component.Instance, "flowNwObjects", new List<FlowNwObject> { new() { Id = 100, Name = "" } });
+            await InvokePageMethod(component, "OpenDuplicateResolver", duplicateGroup);
+            component.Render();
+            await InvokePageMethod(component, "BackfillMissingFlowNwObjectName", "Selected network name");
+            Assert.That(apiConnection.Queries, Does.Contain(FlowMutations.updateFlowNwObject));
+            Assert.That(((List<FlowNwObject>)GetMember(component.Instance, "flowNwObjects")!)[0].Name,
+                Is.EqualTo("Selected network name"));
+
+            apiConnection.FailingQuery = FlowMutations.upsertFlowNwObjectMapping;
+            await InvokePageMethod(component, "ResolveDuplicateMapping", candidate);
+            Assert.That(messages[^1].IsError, Is.True);
+            Assert.That(messages[^1].Message, Does.Contain("Simulated failure"));
+        }
+
+        [Test]
+        public async Task FlowNetworkObjectsPage_EmptyManagementsAndFailedCreateLoad_AreHandled()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection);
+            IRenderedComponent<SettingsFlowNetworkObjects> component = RenderPage<SettingsFlowNetworkObjects>(context);
+            List<(string Title, string Message, bool IsError)> messages = [];
+            SetMember(component.Instance, "DisplayMessageInUi", new Action<Exception?, string, string, bool>((exception, title, message, isError) =>
+                messages.Add((title, exception?.Message ?? message, isError))));
+
+            SetMember(component.Instance, "selectableManagements", new List<Management>());
+            await InvokePageMethod(component, "LoadObjectManagements", true);
+            Assert.That(GetMember(component.Instance, "customObjectManagements"), Is.Empty);
+            Assert.That(GetMember(component.Instance, "namingObjectManagements"), Is.Empty);
+
+            SetMember(component.Instance, "selectableManagements", new List<Management> { new() { Id = 10, Name = "Management" } });
+            apiConnection.FailingQuery = FlowQueries.getFlowCustomObjectCandidates;
+            await InvokePageMethod(component, "OpenCreateCustomObject");
+            Assert.That(messages[^1].IsError, Is.True);
+            Assert.That(GetMember(component.Instance, "CreateCustomObjectMode"), Is.False);
+        }
+
+        [Test]
+        public async Task FlowNetworkObjectsPage_WithoutSettingsRole_DoesNotLoadCatalogs()
+        {
+            await using BunitContext context = CreateNetworkObjectsContext(out FlowNetworkObjectsNamingApiConn apiConnection, Roles.Modeller);
+            IRenderedComponent<SettingsFlowNetworkObjects> component = RenderPage<SettingsFlowNetworkObjects>(context);
+
+            Assert.That(apiConnection.Queries, Is.Empty);
+            Assert.That(GetMember(component.Instance, "workInProgress"), Is.False);
+        }
+
+        [Test]
+        public async Task FlowServiceObjectsPage_CustomDialogSearchAndFailedRequests_AreHandled()
+        {
+            await using BunitContext context = CreateCustomServiceCreateContext(out FlowServiceObjectsCustomCreateApiConn apiConnection);
+            IRenderedComponent<SettingsFlowServiceObjects> component = RenderPage<SettingsFlowServiceObjects>(context);
+            List<(string Title, string Message, bool IsError)> messages = [];
+            SetMember(component.Instance, "DisplayMessageInUi", new Action<Exception?, string, string, bool>((exception, title, message, isError) =>
+                messages.Add((title, exception?.Message ?? message, isError))));
+
+            await InvokePageMethod(component, "OpenCreateCustomObject");
+            object selection = ((System.Collections.IEnumerable)GetMember(component.Instance, "customServiceObjectSelections")!).Cast<object>().First();
+            SetMember(selection, "SearchText", "Service A");
+            component.Render();
+            Assert.That(((List<NetworkService>)GetMember(selection, "FilteredCandidates")!), Has.Count.EqualTo(1));
+            await InvokePageMethod(component, "ClearCustomServiceSearch", selection);
+            Assert.That(GetMember(selection, "SearchText"), Is.EqualTo(""));
+
+            NetworkService candidate = ((List<NetworkService>)GetMember(selection, "Candidates")!)[0];
+            await InvokePageMethod(component, "SelectCustomService", selection, candidate);
+            ((FlowSvcObject)GetMember(component.Instance, "NewCustomFlowSvcObject")!).Name = "Failed custom service";
+            apiConnection.FailingQuery = FlowQueries.insertFlowSvcObjects;
+            await InvokePageMethod(component, "SaveCustomObject");
+            Assert.That(messages[^1].Message, Does.Contain("Simulated failure"));
+            Assert.That(GetMember(component.Instance, "workInProgress"), Is.False);
+            await InvokePageMethod(component, "CloseCreateCustomObject");
+            Assert.That(GetMember(component.Instance, "CreateCustomObjectMode"), Is.False);
+
+            SetMember(component.Instance, "selectableManagements", new List<Management>());
+            SetMember(component.Instance, "customServiceManagements", new List<Management>());
+            SetMember(component.Instance, "namingServiceManagements", new List<Management>());
+            await InvokePageMethod(component, "LoadServiceManagements");
+            Assert.That(GetMember(component.Instance, "customServiceManagements"), Is.Empty);
+            SetMember(component.Instance, "selectableManagements", new List<Management> { new() { Id = 10 } });
+            apiConnection.FailingQuery = FlowQueries.getFlowCustomServiceCandidates;
+            await InvokePageMethod(component, "OpenCreateCustomObject");
+            Assert.That(messages[^1].IsError, Is.True);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task FlowServiceObjectsPage_CustomObjectRejectsIncompleteTechnicalDefinition(bool hasProtocol)
+        {
+            NetworkService candidate = new()
+            {
+                Id = 11,
+                Name = "Incomplete service",
+                Uid = "incomplete-service",
+                ProtoId = hasProtocol ? 6 : null,
+                DestinationPort = null,
+                DestinationPortEnd = hasProtocol ? 443 : null,
+                Type = new NetworkServiceType { Name = ServiceType.SimpleService }
+            };
+            await using BunitContext context = CreateCustomServiceCreateContext(out FlowServiceObjectsCustomCreateApiConn apiConnection,
+                customServiceCandidate: candidate);
+            IRenderedComponent<SettingsFlowServiceObjects> component = RenderPage<SettingsFlowServiceObjects>(context);
+            List<(string Title, string Message, bool IsError)> messages = [];
+            SetMember(component.Instance, "DisplayMessageInUi", new Action<Exception?, string, string, bool>((exception, title, message, isError) =>
+                messages.Add((title, exception?.Message ?? message, isError))));
+
+            await InvokePageMethod(component, "OpenCreateCustomObject");
+            object selection = ((System.Collections.IEnumerable)GetMember(component.Instance, "customServiceObjectSelections")!).Cast<object>().First();
+            await InvokePageMethod(component, "SelectCustomService", selection, candidate);
+            ((FlowSvcObject)GetMember(component.Instance, "NewCustomFlowSvcObject")!).Name = "Incomplete service";
+            await InvokePageMethod(component, "SaveCustomObject");
+
+            Assert.That(messages[^1].Message, Is.EqualTo(new SimulatedUserConfig().GetText("E5123")));
+            Assert.That(apiConnection.Queries, Does.Not.Contain(FlowQueries.insertFlowSvcObjects));
+        }
+
+        [TestCase("network-groups")]
+        [TestCase("service-groups")]
+        [TestCase("service-objects")]
+        [TestCase("time-objects")]
+        public async Task FlowCatalogPage_SearchFiltersCatalogRows(string page)
+        {
+            await using BunitContext context = CreateContext();
+            switch (page)
+            {
+                case "network-groups":
+                    ExerciseCatalogSearch<SettingsFlowNetworkGroups>(context, "groupSearchText", "FilteredFlowNwGroups");
+                    break;
+                case "service-groups":
+                    ExerciseCatalogSearch<SettingsFlowServiceGroups>(context, "groupSearchText", "FilteredFlowSvcGroups");
+                    break;
+                case "service-objects":
+                    ExerciseCatalogSearch<SettingsFlowServiceObjects>(context, "objectSearchText", "FilteredFlowSvcObjects");
+                    break;
+                case "time-objects":
+                    ExerciseCatalogSearch<SettingsFlowTimeObjects>(context, "objectSearchText", "FilteredFlowTimeObjects");
+                    break;
+            }
+        }
+
+        private static void ExerciseCatalogSearch<TComponent>(BunitContext context, string searchField, string filteredProperty)
+            where TComponent : Microsoft.AspNetCore.Components.IComponent
+        {
+            IRenderedComponent<TComponent> component = RenderPage<TComponent>(context);
+            SetMember(component.Instance, searchField, "flow");
+            component.Render();
+            Assert.That(((System.Collections.IEnumerable)GetMember(component.Instance, filteredProperty)!).Cast<object>().Count(), Is.EqualTo(1));
+
+            SetMember(component.Instance, searchField, "no-such-object");
+            component.Render();
+            Assert.That(((System.Collections.IEnumerable)GetMember(component.Instance, filteredProperty)!).Cast<object>(), Is.Empty);
+        }
+
+        private static async Task InvokePageMethod<TComponent>(IRenderedComponent<TComponent> component, string methodName, params object?[] arguments)
+            where TComponent : Microsoft.AspNetCore.Components.IComponent
+        {
+            MethodInfo? method = typeof(TComponent).GetMethod(methodName, BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.That(method, Is.Not.Null, $"Missing method {methodName}.");
+            await component.InvokeAsync(async () =>
+            {
+                object? result = method!.Invoke(component.Instance, arguments);
+                if (result is Task task)
+                {
+                    await task;
+                }
+            });
+        }
+
         private static BunitContext CreateContext()
         {
             return CreateContext(out _);
@@ -1218,7 +1880,11 @@ namespace FWO.Test
     {
         public List<string> Queries { get; } = [];
         public List<string> UpdatedFlowObjectNames { get; } = [];
+        public List<string> FailedQueries { get; } = [];
         public int CustomObjectCandidateQueryCount { get; private set; }
+        public int? BatchAffectedRowsOverride { get; set; }
+        public string? FailingQuery { get; set; }
+        public bool ReturnEmptyInsertResult { get; set; }
 
         private readonly FlowNwObject flowNwObject = new()
         {
@@ -1289,6 +1955,11 @@ namespace FWO.Test
         public override Task<QueryResponseType> SendQueryAsync<QueryResponseType>(string query, object? variables = null, string? operationName = null, QueryChunkingOptions? chunkingOptions = null)
         {
             Queries.Add(query);
+            if (query == FailingQuery)
+            {
+                FailedQueries.Add(query);
+                throw new InvalidOperationException($"Simulated failure for {query}");
+            }
             if (query == FlowQueries.getFlowSelectableManagements)
             {
                 return Task.FromResult((QueryResponseType)(object)new List<Management>
@@ -1346,7 +2017,56 @@ namespace FWO.Test
             {
                 return Task.FromResult((QueryResponseType)(object)new List<Management>());
             }
-            if (query == FlowMutations.updateFlowNwObjects && typeof(QueryResponseType) == typeof(List<MutationResult>))
+            if (query == FlowMutations.updateFlowNwObject)
+            {
+                return Task.FromResult((QueryResponseType)(object)new FlowNwObject
+                {
+                    Id = GetAnonymousProperty<long>(variables, "nwobjId"),
+                    Name = GetAnonymousProperty<string>(variables, "name"),
+                    ShowInRequestModule = GetAnonymousProperty<bool>(variables, "showInRequestModule"),
+                    State = FlowState.Requested
+                });
+            }
+            if (query == FlowMutations.updateFlowNwObjectVisibility)
+            {
+                return Task.FromResult((QueryResponseType)(object)new FlowNwObject
+                {
+                    Id = GetAnonymousProperty<long>(variables, "nwobjId"),
+                    Name = flowNwObject.Name,
+                    ShowInRequestModule = GetAnonymousProperty<bool>(variables, "showInRequestModule"),
+                    State = flowNwObject.State
+                });
+            }
+            if (query == FlowMutations.insertFlowNwObject)
+            {
+                FlowNwObjectInsertResult result = new();
+                if (!ReturnEmptyInsertResult)
+                {
+                    result.Returning.Add(new FlowNwObject
+                    {
+                        Id = 900,
+                        Name = GetAnonymousProperty<string>(variables, "name"),
+                        ShowInRequestModule = GetAnonymousProperty<bool>(variables, "showInRequestModule")
+                    });
+                }
+                return Task.FromResult((QueryResponseType)(object)result);
+            }
+            if (query == FlowMutations.upsertFlowNwObjectMapping)
+            {
+                long objectId = GetAnonymousProperty<long>(variables, "objId");
+                return Task.FromResult((QueryResponseType)(object)new NetworkObject
+                {
+                    Id = objectId,
+                    Name = objectId == 1 ? "" : "Second Local Object",
+                    Uid = $"local-{objectId}",
+                    FlowNetworkObjectId = GetAnonymousProperty<long>(variables, "flowNwobjId"),
+                    FlowActive = GetAnonymousProperty<bool>(variables, "activeOnMgm"),
+                    Type = new NetworkObjectType { Id = 1, Name = "host" }
+                });
+            }
+            if ((query == FlowMutations.updateFlowNwObjects || query == FlowMutations.updateFlowNwGroups ||
+                query == FlowMutations.updateFlowSvcObjects || query == FlowMutations.updateFlowSvcGroups ||
+                query == FlowMutations.updateFlowTimeObjects) && typeof(QueryResponseType) == typeof(List<MutationResult>))
             {
                 List<object> updates = GetAnonymousProperty<List<object>>(variables, "updates");
                 foreach (object update in updates)
@@ -1362,13 +2082,17 @@ namespace FWO.Test
                 {
                     new()
                     {
-                        AffectedRows = updates.Count
+                        AffectedRows = BatchAffectedRowsOverride ?? updates.Count
                     }
                 });
             }
             if (query == ConfigQueries.upsertConfigItems)
             {
                 return Task.FromResult((QueryResponseType)(object)new object());
+            }
+            if (query == FlowMutations.resetFlowDB)
+            {
+                return Task.FromResult((QueryResponseType)(object)new MutationResult { AffectedRows = 1 });
             }
 
             throw new InvalidOperationException($"Unexpected query: {query}");
@@ -1469,6 +2193,7 @@ namespace FWO.Test
         public List<(long ServiceId, long FlowSvcgrpId, bool ActiveOnMgm)> ServiceGroupMappingCalls { get; } = [];
         public List<(long ObjectId, long FlowNwgrpId, bool ActiveOnMgm)> NetworkGroupMappingCalls { get; } = [];
         public List<(long TimeObjectId, long FlowTimeobjId, bool ActiveOnMgm)> TimeObjectMappingCalls { get; } = [];
+        public string? FailingQuery { get; set; }
 
         private static readonly List<IpProtocol> kIpProtocols =
         [
@@ -1567,6 +2292,27 @@ namespace FWO.Test
         public override Task<QueryResponseType> SendQueryAsync<QueryResponseType>(string query, object? variables = null, string? operationName = null, QueryChunkingOptions? chunkingOptions = null)
         {
             Queries.Add(query);
+
+            if (query == FailingQuery)
+            {
+                throw new InvalidOperationException($"Simulated failure for {query}");
+            }
+
+            if (query == FlowMutations.updateFlowNwGroup || query == FlowMutations.updateFlowSvcGroup ||
+                query == FlowMutations.updateFlowTimeObject || query == FlowMutations.updateFlowSvcObject ||
+                query == FlowMutations.updateFlowNwObject)
+            {
+                object updated = Activator.CreateInstance<QueryResponseType>()!;
+                PropertyInfo? idProperty = typeof(QueryResponseType).GetProperty("Id");
+                string idKey = query == FlowMutations.updateFlowNwGroup ? "nwgroupId" :
+                    query == FlowMutations.updateFlowSvcGroup ? "svcgroupId" :
+                    query == FlowMutations.updateFlowTimeObject ? "timeobjId" :
+                    query == FlowMutations.updateFlowSvcObject ? "svcobjId" : "nwobjId";
+                idProperty?.SetValue(updated, GetAnonymousProperty<long>(variables, idKey));
+                typeof(QueryResponseType).GetProperty("Name")?.SetValue(updated, GetAnonymousProperty<string>(variables, "name"));
+                typeof(QueryResponseType).GetProperty("ShowInRequestModule")?.SetValue(updated, GetAnonymousProperty<bool>(variables, "showInRequestModule"));
+                return Task.FromResult((QueryResponseType)updated);
+            }
 
             if (query == FlowMutations.upsertFlowSvcGroupMapping && typeof(QueryResponseType) == typeof(NetworkService))
             {
@@ -1671,6 +2417,7 @@ namespace FWO.Test
         ];
 
         public List<string> Queries { get; } = [];
+        public string? FailingQuery { get; set; }
         public FlowSvcObjectInsert? InsertedServiceObject { get; private set; }
         public List<(long ServiceId, long FlowSvcobjId, bool ActiveOnMgm)> MappingCalls { get; } = [];
 
@@ -1775,6 +2522,10 @@ namespace FWO.Test
         public override Task<QueryResponseType> SendQueryAsync<QueryResponseType>(string query, object? variables = null, string? operationName = null, QueryChunkingOptions? chunkingOptions = null)
         {
             Queries.Add(query);
+            if (query == FailingQuery)
+            {
+                throw new InvalidOperationException($"Simulated failure for {query}");
+            }
             if (query == FlowQueries.getFlowServiceObjects)
             {
                 return Task.FromResult((QueryResponseType)(object)new List<FlowSvcObject> { flowSvcObject });
@@ -2331,6 +3082,7 @@ namespace FWO.Test
     {
         public List<string> Queries { get; } = [];
         public List<(long ObjectId, long FlowNwobjId, bool ActiveOnMgm)> MappingCalls { get; } = [];
+        public string? FailingQuery { get; set; }
         private readonly Management customObjectManagement;
 
         private readonly FlowNwObject flowNwObject = new()
@@ -2438,6 +3190,19 @@ namespace FWO.Test
         public override Task<QueryResponseType> SendQueryAsync<QueryResponseType>(string query, object? variables = null, string? operationName = null, QueryChunkingOptions? chunkingOptions = null)
         {
             Queries.Add(query);
+            if (query == FailingQuery)
+            {
+                throw new InvalidOperationException($"Simulated failure for {query}");
+            }
+            if (query == FlowMutations.updateFlowNwObject)
+            {
+                return Task.FromResult((QueryResponseType)(object)new FlowNwObject
+                {
+                    Id = GetAnonymousProperty<long>(variables, "nwobjId"),
+                    Name = GetAnonymousProperty<string>(variables, "name"),
+                    ShowInRequestModule = GetAnonymousProperty<bool>(variables, "showInRequestModule")
+                });
+            }
             if (query == FlowQueries.getFlowSelectableManagements)
             {
                 return Task.FromResult((QueryResponseType)(object)new List<Management> { new() { Id = 10, Name = "Management" } });
