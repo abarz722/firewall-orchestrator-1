@@ -312,6 +312,120 @@ namespace FWO.Test
         }
 
         [Test]
+        public async Task AdaptDeviceFilter_ForUnusedRules_RemovesUnsupportedDevices()
+        {
+            MethodInfo adaptDeviceFilter = GetPrivateStaticMethod("AdaptDeviceFilter");
+            ReportParams reportParams = new() { ReportType = (int)ReportType.UnusedRules };
+            ReportJobApiConnection apiConnection = new();
+
+            await (Task)adaptDeviceFilter.Invoke(null, [reportParams, apiConnection])!;
+
+            Assert.That(apiConnection.GetDevicesByManagementCalls, Is.EqualTo(1));
+            Assert.That(reportParams.DeviceFilter.Managements[0].Devices.All(device => !device.Selected), Is.True);
+        }
+
+        [Test]
+        public void AdaptDeviceFilter_PropagatesDeviceQueryFailure()
+        {
+            MethodInfo adaptDeviceFilter = GetPrivateStaticMethod("AdaptDeviceFilter");
+            ReportParams reportParams = new() { ReportType = (int)ReportType.Rules };
+            ThrowingJobApiConnection apiConnection = new();
+
+            Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await (Task)adaptDeviceFilter.Invoke(null, [reportParams, apiConnection])!);
+        }
+
+        [Test]
+        public async Task InitUserEnvironment_RejectsLostModellingOwnership()
+        {
+            SetApiServerUri("http://unit-test");
+            EmptyListJobApiConnection scheduler = new();
+            AuthorizedContextReportJob job = new(scheduler);
+            ReportSchedule schedule = CreateDailyTicketReportSchedule(new DateTime(2026, 4, 21, 10, 0, 0));
+            schedule.Template.ReportParams.ReportType = (int)ReportType.Connections;
+
+            (ApiConnection? connection, UserConfig? config) = await job.Initialize(schedule);
+
+            Assert.That(connection, Is.Null);
+            Assert.That(config, Is.Null);
+            Assert.That(scheduler.Queries, Does.Contain(OwnerQueries.getOwnersForUser));
+        }
+
+        [Test]
+        public async Task InitUserEnvironment_KeepsAdminAndWorkflowContexts()
+        {
+            SetApiServerUri("http://unit-test");
+            EmptyListJobApiConnection scheduler = new();
+            AuthorizedContextReportJob job = new(scheduler);
+            ReportSchedule schedule = CreateDailyTicketReportSchedule(new DateTime(2026, 4, 21, 10, 0, 0));
+            schedule.ScheduleOwningUser.Roles = [Roles.Admin];
+            schedule.Template.ReportParams.ReportType = (int)ReportType.Connections;
+
+            (ApiConnection? adminConnection, UserConfig? adminConfig) = await job.Initialize(schedule);
+            schedule.Template.ReportParams.ReportType = (int)ReportType.TicketReport;
+            (ApiConnection? workflowConnection, UserConfig? workflowConfig) = await job.Initialize(schedule);
+
+            Assert.That(adminConnection, Is.Not.Null);
+            Assert.That(adminConfig?.User.Roles, Does.Contain(Roles.Admin));
+            Assert.That(workflowConnection, Is.Not.Null);
+            Assert.That(workflowConfig, Is.Not.Null);
+            adminConfig?.Dispose();
+            workflowConfig?.Dispose();
+        }
+
+        private sealed class AuthorizedContextReportJob(ApiConnection scheduler)
+            : ReportJob(scheduler, new JwtWriter(new RsaSecurityKey(RSA.Create())))
+        {
+            public Task<(ApiConnection?, UserConfig?)> Initialize(ReportSchedule schedule) => InitUserEnvironment(schedule);
+
+            protected override Task<(ApiConnection, UserConfig)> CreateAuthorizedUserContext(ReportSchedule reportSchedule) =>
+                Task.FromResult<(ApiConnection, UserConfig)>((new EmptyListJobApiConnection(), UserConfig.ForTextOnly(new SimulatedGlobalConfig())));
+        }
+
+        [Test]
+        public async Task GenerateReport_ReturnsWhenOwnerContextIsUnavailable()
+        {
+            SetApiServerUri("http://unit-test");
+            ReportJobApiConnection scheduler = new();
+            MissingContextReportJob job = new(scheduler);
+            MethodInfo generateReport = GetPrivateInstanceMethod("GenerateReport");
+
+            await (Task)generateReport.Invoke(job,
+                [CreateDailyTicketReportSchedule(new DateTime(2026, 4, 21, 10, 0, 0)), new DateTime(2026, 4, 21, 10, 0, 0), CancellationToken.None])!;
+
+            Assert.That(job.InitCalls, Is.EqualTo(1));
+            Assert.That(scheduler.Queries, Is.Empty);
+        }
+
+        private sealed class MissingContextReportJob(ApiConnection scheduler)
+            : ReportJob(scheduler, new JwtWriter(new RsaSecurityKey(RSA.Create())))
+        {
+            public int InitCalls { get; private set; }
+
+            protected override Task<(ApiConnection?, UserConfig?)> InitUserEnvironment(ReportSchedule reportSchedule)
+            {
+                InitCalls++;
+                return Task.FromResult<(ApiConnection?, UserConfig?)>((null, null));
+            }
+        }
+
+        [TestCase(SchedulerInterval.Months)]
+        [TestCase(SchedulerInterval.Years)]
+        public async Task ProcessScheduledReport_AdvancesCalendarIntervals(SchedulerInterval interval)
+        {
+            ReportJob job = CreateReportJob();
+            MethodInfo process = GetPrivateInstanceMethod("ProcessScheduledReport");
+            DateTime original = new(2024, 1, 1, 10, 0, 0);
+            ReportSchedule schedule = CreateDailyTicketReportSchedule(original);
+            schedule.RepeatInterval = interval;
+
+            await (Task)process.Invoke(job,
+                [schedule, new DateTimeOffset(2026, 4, 21, 10, 0, 0, TimeSpan.Zero), CancellationToken.None])!;
+
+            Assert.That(schedule.StartTime, Is.GreaterThan(original));
+        }
+
+        [Test]
         public async Task SaveReportToArchive_PersistsAllExpectedFields()
         {
             MethodInfo saveReportToArchive = GetPrivateStaticMethod("SaveReportToArchive");

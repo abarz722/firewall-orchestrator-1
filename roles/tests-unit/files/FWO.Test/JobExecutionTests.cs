@@ -7,6 +7,7 @@ using FWO.DeviceAutoDiscovery;
 using FWO.Middleware.Server;
 using FWO.Middleware.Server.Jobs;
 using FWO.Services;
+using FWO.Services.Modelling;
 using NUnit.Framework;
 using Quartz;
 
@@ -542,6 +543,42 @@ namespace FWO.Test
                 Assert.That(analysedFlags, Does.Contain(ConState.NotImplemented.ToString()));
                 Assert.That(analysedFlags, Does.Not.Contain(ConState.EmptyAppRoles.ToString()));
             });
+        }
+
+        [Test]
+        public async Task Execute_LogsAnalysisFailureWithoutCrashing()
+        {
+            SimulatedVarianceApiConnection apiConnection = new()
+            {
+                Owners = [SimulatedVarianceConnections.Owner],
+                DummyAppRoleId = SimulatedVarianceConnections.kDummyAppRoleId,
+                OwnerConnections = [SimulatedVarianceConnections.WithEmptyDummyAppRole()]
+            };
+            VarianceAnalysisJob job = new FailingAnalysisJob(apiConnection);
+
+            await job.Execute(null!);
+
+            Assert.That(apiConnection.Queries, Does.Contain(OwnerQueries.getOwners));
+        }
+
+        private sealed class FailingAnalysisJob(SimulatedVarianceApiConnection apiConnection)
+            : VarianceAnalysisJob(apiConnection, new SimulatedGlobalConfig())
+        {
+            protected override Task<bool> AnalyseConnections(ModellingVarianceAnalysis analysis,
+                List<ModellingConnection> connections, long dummyAppRoleId, CancellationToken cancellationToken) =>
+                Task.FromResult(false);
+        }
+
+        [Test]
+        public async Task Execute_ReportsUnexpectedQueryFailure()
+        {
+            ThrowingJobApiConnection apiConnection = new();
+            VarianceAnalysisJob job = new(apiConnection, new SimulatedGlobalConfig());
+
+            await job.Execute(null!);
+
+            Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.addLogEntry));
+            Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.getOpenAlerts));
         }
 
         private static IEnumerable<string> WrittenFlags(SimulatedVarianceApiConnection apiConnection, int connectionId)

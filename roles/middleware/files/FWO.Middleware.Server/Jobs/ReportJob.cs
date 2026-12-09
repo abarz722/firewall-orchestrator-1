@@ -242,12 +242,7 @@ namespace FWO.Middleware.Server.Jobs
         /// <returns>Both null if the report must not be generated for this user.</returns>
         protected virtual async Task<(ApiConnection?, UserConfig?)> InitUserEnvironment(ReportSchedule reportSchedule)
         {
-            List<Ldap> connectedLdaps = await apiConnectionScheduler.SendQueryAsync<List<Ldap>>(AuthQueries.getLdapConnections);
-            AuthManager authManager = new(jwtWriter, connectedLdaps, apiConnectionScheduler, tokenLifetimeProvider);
-            string jwt = await authManager.AuthorizeUserAsync(reportSchedule.ScheduleOwningUser, validatePassword: false);
-            ApiConnection apiConnectionUserContext = new GraphQlApiConnection(apiServerUri, jwt);
-            GlobalConfig globalConfig = await GlobalConfig.ConstructAsync(jwt);
-            UserConfig userConfig = await UserConfig.ConstructAsync(globalConfig, apiConnectionUserContext, reportSchedule.ScheduleOwningUser.DbId);
+            (ApiConnection apiConnectionUserContext, UserConfig userConfig) = await CreateAuthorizedUserContext(reportSchedule);
 
             ReportType reportType = (ReportType)reportSchedule.Template.ReportParams.ReportType;
             if (reportType.IsModellingReport() || reportType.IsWorkflowReport())
@@ -270,6 +265,19 @@ namespace FWO.Middleware.Server.Jobs
                     return (null, null);
                 }
             }
+
+            return (apiConnectionUserContext, userConfig);
+        }
+
+        /// <summary>Authorizes the schedule owner and creates their API and configuration context.</summary>
+        protected virtual async Task<(ApiConnection, UserConfig)> CreateAuthorizedUserContext(ReportSchedule reportSchedule)
+        {
+            List<Ldap> connectedLdaps = await apiConnectionScheduler.SendQueryAsync<List<Ldap>>(AuthQueries.getLdapConnections);
+            AuthManager authManager = new(jwtWriter, connectedLdaps, apiConnectionScheduler, tokenLifetimeProvider);
+            string jwt = await authManager.AuthorizeUserAsync(reportSchedule.ScheduleOwningUser, validatePassword: false);
+            ApiConnection apiConnectionUserContext = new GraphQlApiConnection(apiServerUri, jwt);
+            GlobalConfig globalConfig = await GlobalConfig.ConstructAsync(jwt);
+            UserConfig userConfig = await UserConfig.ConstructAsync(globalConfig, apiConnectionUserContext, reportSchedule.ScheduleOwningUser.DbId);
 
             return (apiConnectionUserContext, userConfig);
         }
