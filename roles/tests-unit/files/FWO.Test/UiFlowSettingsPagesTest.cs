@@ -1539,7 +1539,7 @@ namespace FWO.Test
             object selection = ((System.Collections.IEnumerable)GetMember(component.Instance, "customServiceObjectSelections")!).Cast<object>().First();
             SetMember(selection, "SearchText", "Service A");
             component.Render();
-            Assert.That(((List<NetworkService>)GetMember(selection, "FilteredCandidates")!), Has.Count.EqualTo(1));
+            Assert.That(((List<NetworkService>)selection.GetType().GetMethod("GetFilteredCandidates")!.Invoke(selection, null)!), Has.Count.EqualTo(1));
             await InvokePageMethod(component, "ClearCustomServiceSearch", selection);
             Assert.That(GetMember(selection, "SearchText"), Is.EqualTo(""));
 
@@ -1605,31 +1605,33 @@ namespace FWO.Test
             switch (page)
             {
                 case "network-groups":
-                    ExerciseCatalogSearch<SettingsFlowNetworkGroups>(context, "groupSearchText", "FilteredFlowNwGroups");
+                    ExerciseCatalogSearch<SettingsFlowNetworkGroups>(context, "groupSearchText", "GetFilteredFlowNwGroups");
                     break;
                 case "service-groups":
-                    ExerciseCatalogSearch<SettingsFlowServiceGroups>(context, "groupSearchText", "FilteredFlowSvcGroups");
+                    ExerciseCatalogSearch<SettingsFlowServiceGroups>(context, "groupSearchText", "GetFilteredFlowSvcGroups");
                     break;
                 case "service-objects":
-                    ExerciseCatalogSearch<SettingsFlowServiceObjects>(context, "objectSearchText", "FilteredFlowSvcObjects");
+                    ExerciseCatalogSearch<SettingsFlowServiceObjects>(context, "objectSearchText", "GetFilteredFlowSvcObjects");
                     break;
                 case "time-objects":
-                    ExerciseCatalogSearch<SettingsFlowTimeObjects>(context, "objectSearchText", "FilteredFlowTimeObjects");
+                    ExerciseCatalogSearch<SettingsFlowTimeObjects>(context, "objectSearchText", "GetFilteredFlowTimeObjects");
                     break;
             }
         }
 
-        private static void ExerciseCatalogSearch<TComponent>(BunitContext context, string searchField, string filteredProperty)
+        private static void ExerciseCatalogSearch<TComponent>(BunitContext context, string searchField, string filteredMethod)
             where TComponent : Microsoft.AspNetCore.Components.IComponent
         {
             IRenderedComponent<TComponent> component = RenderPage<TComponent>(context);
+            MethodInfo? method = typeof(TComponent).GetMethod(filteredMethod, BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.That(method, Is.Not.Null, $"Missing method {filteredMethod}.");
             SetMember(component.Instance, searchField, "flow");
             component.Render();
-            Assert.That(((System.Collections.IEnumerable)GetMember(component.Instance, filteredProperty)!).Cast<object>().Count(), Is.EqualTo(1));
+            Assert.That(((System.Collections.IEnumerable)method!.Invoke(component.Instance, null)!).Cast<object>().Count(), Is.EqualTo(1));
 
             SetMember(component.Instance, searchField, "no-such-object");
             component.Render();
-            Assert.That(((System.Collections.IEnumerable)GetMember(component.Instance, filteredProperty)!).Cast<object>(), Is.Empty);
+            Assert.That(((System.Collections.IEnumerable)method!.Invoke(component.Instance, null)!).Cast<object>(), Is.Empty);
         }
 
         private static async Task InvokePageMethod<TComponent>(IRenderedComponent<TComponent> component, string methodName, params object?[] arguments)

@@ -1,0 +1,186 @@
+using FWO.Api.Client;
+using FWO.Api.Client.Queries;
+using FWO.Data;
+using FWO.DeviceAutoDiscovery;
+using FWO.Test.Mocks;
+using MailKit.Security;
+using NUnit.Framework;
+using System.Net;
+using System.Reflection;
+
+namespace FWO.Test
+{
+    [TestFixture]
+    internal class AutoDiscoveryCpMdsTest
+    {
+        private sealed class DiscoveryApi : SimulatedApiConnection
+        {
+            public List<string> Queries { get; } = [];
+
+            public override Task<T> SendQueryAsync<T>(string query, object? variables = null, string? operationName = null, QueryChunkingOptions? chunkingOptions = null)
+            {
+                Queries.Add(query);
+                object result = query == DeviceQueries.getManagementsDetails ? new List<Management>() : new ReturnId { UpdatedId = 1 };
+                return Task.FromResult((T)result);
+            }
+        }
+
+        private sealed class TestDiscovery : AutoDiscoveryCpMds
+        {
+            private readonly StubCheckPointClient client;
+
+            public TestDiscovery(Management management, DiscoveryApi api, StubCheckPointClient client) : base(management, api, true)
+            {
+                this.client = client;
+            }
+
+            protected override CheckPointClient CreateCheckPointClient(Management management) => client;
+            public Task<List<CpDevice>> Managers(string session) => GetManagers(client, session);
+            public Task<string> ManagementUid(string session, string hostname) => GetMgmUid(client, session, hostname);
+            public static Task<string> GlobalUid(CheckPointClient client, string session) => GetGlobalDomainUid(client, session);
+        }
+
+        private static Management CreateManagement(int typeId = 13, string typeName = "Check Point")
+        {
+            Management management = new()
+            {
+                Id = 1,
+                Name = "mds",
+                Hostname = "127.0.0.1",
+                Port = 443,
+                DeviceType = new DeviceType { Id = typeId, Name = typeName },
+                ImportCredential = new Credential { ImportUser = "api" }
+            };
+            return management;
+        }
+
+        private static TestDiscovery CreateDiscovery(Management management, DiscoveryApi api, DiscoveryHttpHandler handler) =>
+            new(management, api, new StubCheckPointClient(management, handler));
+
+        private const string kDevices = """{"objects":[{"name":"manager","uid":"manager-uid","type":"checkpoint-host","ipv4-address":"127.0.0.1"},{"name":"gateway","uid":"gateway-uid","type":"simple-gateway"},{"name":"member","uid":"member-uid","type":"cluster-member"}]}""";
+
+        [Test]
+        public async Task Run_MdsDiscoversDomainsAndGatewaysThenLogsOut()
+        {
+            Management management = CreateManagement();
+            DiscoveryApi api = new();
+            DiscoveryHttpHandler handler = new();
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"sid":"main"}"""));
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"sid":"system"}"""));
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"objects":[{"name":"mds","uid":"mds-uid"}]}"""));
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"objects":[{"name":"domain-1","uid":"domain-uid"},{"name":"https://invalid.example","uid":"rejected"}]}"""));
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"sid":"domain"}"""));
+            handler.Responses.Enqueue((HttpStatusCode.OK, kDevices));
+            handler.Responses.Enqueue((HttpStatusCode.OK, kDevices));
+            handler.Responses.Enqueue((HttpStatusCode.OK, "{}"));
+            handler.Responses.Enqueue((HttpStatusCode.OK, "{}"));
+            TestDiscovery discovery = CreateDiscovery(management, api, handler);
+
+            List<Management> changes = await discovery.Run();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(changes, Has.Count.EqualTo(1));
+                Assert.That(changes[0].Name, Is.EqualTo("mds__domain-1"));
+                Assert.That(changes[0].Uid, Is.EqualTo("manager-uid"));
+                Assert.That(changes[0].Devices.Select(device => device.Name), Is.EqualTo(new List<string> { "gateway" }));
+                Assert.That(management.Uid, Is.EqualTo("mds-uid"));
+                Assert.That(api.Queries, Does.Contain(DeviceQueries.updateManagementUids));
+                Assert.That(handler.Requests.Count(request => request.Path == "/web_api/logout"), Is.EqualTo(2));
+            });
+        }
+
+        [Test]
+        public async Task Run_StandaloneManagementCreatesChildWithoutSupermanager()
+        {
+            Management management = CreateManagement(DeviceTypeIds.kCheckPointR8x);
+            management.Uid = "known-uid";
+            DiscoveryApi api = new();
+            DiscoveryHttpHandler handler = new();
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"sid":"main"}"""));
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"sid":"domain"}"""));
+            handler.Responses.Enqueue((HttpStatusCode.OK, kDevices));
+            handler.Responses.Enqueue((HttpStatusCode.OK, kDevices));
+            handler.Responses.Enqueue((HttpStatusCode.OK, "{}"));
+            handler.Responses.Enqueue((HttpStatusCode.BadRequest, "{}"));
+            TestDiscovery discovery = CreateDiscovery(management, api, handler);
+
+            List<Management> changes = await discovery.Run();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(changes.Single().Name, Is.EqualTo("mds"));
+                Assert.That(changes.Single().SuperManagerId, Is.Null);
+                Assert.That(changes.Single().ConfigPath, Is.Empty);
+                Assert.That(changes.Single().IsSupermanager, Is.False);
+                Assert.That(api.Queries, Does.Not.Contain(DeviceQueries.updateManagementUids));
+            });
+        }
+
+        [Test]
+        public async Task Run_UnsupportedNameAndNullManagementDoNotConnect()
+        {
+            Management management = CreateManagement(typeName: "CheckPoint");
+            DiscoveryApi api = new();
+            DiscoveryHttpHandler handler = new();
+            TestDiscovery discovery = CreateDiscovery(management, api, handler);
+            Assert.That(await discovery.Run(), Is.Empty);
+            Assert.That(handler.Requests, Is.Empty);
+
+            discovery.SuperManagement = null!;
+            Assert.That(await discovery.Run(), Is.Null);
+        }
+
+        [Test]
+        public void Run_RejectsFailedLoginAndCancellation()
+        {
+            Management management = CreateManagement();
+            DiscoveryHttpHandler handler = new();
+            handler.Responses.Enqueue((HttpStatusCode.Unauthorized, "{}"));
+            TestDiscovery discovery = CreateDiscovery(management, new DiscoveryApi(), handler);
+            Assert.ThrowsAsync<AuthenticationException>(() => discovery.Run());
+
+            using CancellationTokenSource canceled = new();
+            canceled.Cancel();
+            Assert.ThrowsAsync<OperationCanceledException>(() => discovery.Run(canceled.Token));
+            Assert.That(handler.Requests, Has.Count.EqualTo(1));
+        }
+
+        [Test]
+        public async Task Helpers_ResolveManagerUidAndGlobalDomain()
+        {
+            Management management = CreateManagement();
+            DiscoveryHttpHandler handler = new();
+            handler.Responses.Enqueue((HttpStatusCode.OK, kDevices));
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"objects":[{"name":"gateway","uid":"gw","type":"simple-gateway"}]}"""));
+            handler.Responses.Enqueue((HttpStatusCode.OK, kDevices));
+            handler.Responses.Enqueue((HttpStatusCode.OK, kDevices));
+            handler.Responses.Enqueue((HttpStatusCode.OK, """{"name":"Global","uid":"global-uid"}"""));
+            TestDiscovery discovery = CreateDiscovery(management, new DiscoveryApi(), handler);
+
+            string exactUid = await discovery.ManagementUid("session", "127.0.0.1");
+            string noHostUid = await discovery.ManagementUid("session", "127.0.0.1");
+            string fallbackUid = await discovery.ManagementUid("session", "127.0.0.2");
+            List<CpDevice> managers = await discovery.Managers("session");
+            string globalUid = await TestDiscovery.GlobalUid(new StubCheckPointClient(management, handler), "session");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(exactUid, Is.EqualTo("manager-uid"));
+                Assert.That(noHostUid, Is.Empty);
+                Assert.That(fallbackUid, Is.EqualTo("manager-uid"));
+                Assert.That(managers.Single().Name, Is.EqualTo("manager"));
+                Assert.That(globalUid, Is.EqualTo("global-uid"));
+            });
+        }
+
+        [Test]
+        public void DefaultClientFactory_CreatesCheckPointClient()
+        {
+            Management management = CreateManagement();
+            AutoDiscoveryCpMds discovery = new(management, new DiscoveryApi(), true);
+            MethodInfo factory = typeof(AutoDiscoveryCpMds).GetMethod("CreateCheckPointClient", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.That(factory.Invoke(discovery, [management]), Is.TypeOf<CheckPointClient>());
+        }
+    }
+}

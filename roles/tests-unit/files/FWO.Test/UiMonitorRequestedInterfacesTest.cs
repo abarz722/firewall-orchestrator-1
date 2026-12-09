@@ -892,7 +892,7 @@ namespace FWO.Test
                 Assert.That(page.Markup, Does.Contain("new-requested-if"));
                 Assert.That(page.Markup, Does.Contain("901"));
                 Assert.That(page.FindAll("textarea"), Has.Count.EqualTo(1));
-                Assert.That(GetPrivateField<List<long>>(page.Instance, "OpenRemovedTicketIds"), Is.EqualTo(new List<long> { 901 }));
+                Assert.That((List<long>)GetPrivateMethod("GetOpenRemovedTicketIds").Invoke(page.Instance, null)!, Is.EqualTo(new List<long> { 901 }));
             });
 
             SetPrivateField(page.Instance, "WorkInProgress", true);

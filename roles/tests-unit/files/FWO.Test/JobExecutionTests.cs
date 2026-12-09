@@ -3,6 +3,7 @@ using FWO.Basics;
 using FWO.Config.Api;
 using FWO.Data;
 using FWO.Data.Modelling;
+using FWO.DeviceAutoDiscovery;
 using FWO.Middleware.Server;
 using FWO.Middleware.Server.Jobs;
 using FWO.Services;
@@ -71,6 +72,91 @@ namespace FWO.Test
                 "the deleted management found by the delta is neither alerted nor logged");
         }
 
+        [Test]
+        public async Task Execute_LogsWhenDiscoveryFindsNoChanges()
+        {
+            ScriptedDiscoveryApiConnection apiConnection = new();
+            ScriptedAutoDiscoverJob job = new(apiConnection, []);
+
+            await job.Execute(null!);
+
+            Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.addLogEntry));
+            Assert.That(apiConnection.Queries, Does.Not.Contain(MonitorQueries.addAlert));
+        }
+
+        [Test]
+        public async Task Execute_AlertsForNewManagementAndGateway()
+        {
+            ScriptedDiscoveryApiConnection apiConnection = new();
+            List<Management> changes =
+            [
+                new()
+                {
+                    Name = "domain-a", ConfigPath = "domain-a", DeviceType = new DeviceType { Id = 9 },
+                    Devices = [new Device { DeviceType = new DeviceType(), Management = new Management() }]
+                }
+            ];
+            ScriptedAutoDiscoverJob job = new(apiConnection, changes);
+
+            await job.Execute(null!);
+
+            Assert.That(apiConnection.Queries.Count(query => query == MonitorQueries.addAlert), Is.EqualTo(2));
+            Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.addLogEntry));
+        }
+
+        [Test]
+        public async Task Execute_AlertsWhenOneManagementDiscoveryFails()
+        {
+            ScriptedDiscoveryApiConnection apiConnection = new();
+            ScriptedAutoDiscoverJob job = new(apiConnection, [], new InvalidOperationException("discovery failed"));
+
+            await job.Execute(null!);
+
+            Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.addAlert));
+            Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.addLogEntry));
+        }
+
+        private sealed class ScriptedAutoDiscoverJob(ScriptedDiscoveryApiConnection apiConnection,
+            List<Management> changes, Exception? failure = null)
+            : AutoDiscoverJob(apiConnection, new SimulatedGlobalConfig())
+        {
+            protected override AutoDiscoveryBase CreateDiscovery(Management management) =>
+                new ScriptedDiscovery(management, apiConnection, changes, failure);
+        }
+
+        private sealed class ScriptedDiscovery(Management management, ScriptedDiscoveryApiConnection apiConnection,
+            List<Management> changes, Exception? failure)
+            : AutoDiscoveryBase(management, apiConnection, true)
+        {
+            public override Task<List<Management>> Run(CancellationToken cancellationToken = default) =>
+                failure == null ? Task.FromResult(changes) : Task.FromException<List<Management>>(failure);
+        }
+
+        private sealed class ScriptedDiscoveryApiConnection : JobTestApiConnectionBase
+        {
+            protected override Task<QueryResponseType> HandleQueryAsync<QueryResponseType>(string query, object? variables,
+                string? operationName, FWO.Api.Client.QueryChunkingOptions? chunkingOptions)
+            {
+                if (query == DeviceQueries.getManagementsDetails)
+                {
+                    List<Management> managements =
+                    [
+                        new() { Id = 1, Name = "mds", Hostname = "mds.example.test",
+                            DeviceType = new DeviceType { Id = 13, Name = "CheckPoint" } }
+                    ];
+                    return Task.FromResult((QueryResponseType)(object)managements);
+                }
+                if (query == MonitorQueries.addAlert)
+                {
+                    return Task.FromResult((QueryResponseType)(object)new ReturnIdWrapper
+                    {
+                        ReturnIds = [new ReturnId { NewIdLong = 42 }]
+                    });
+                }
+                return ReturnEmptyOrDefault<QueryResponseType>();
+            }
+        }
+
         /// <summary>
         /// Returns a super management whose only sub management is missing from the discovery,
         /// so the delta calculation reports it as deleted.
@@ -129,6 +215,18 @@ namespace FWO.Test
             Assert.That(apiConnection.Queries[1], Is.EqualTo(MonitorQueries.addLogEntry));
             Assert.That(apiConnection.Queries[2], Is.EqualTo(MonitorQueries.getOpenAlerts));
         }
+
+        [Test]
+        public async Task Execute_WithNoViolationsCompletesCheckAndPersistence()
+        {
+            EmptyListJobApiConnection apiConnection = new();
+            ComplianceJob job = new(apiConnection, new SimulatedGlobalConfig());
+
+            await job.Execute(null!);
+
+            Assert.That(apiConnection.Queries, Does.Contain(ConfigQueries.getConfigItemsByUser));
+            Assert.That(apiConnection.Queries, Does.Not.Contain(MonitorQueries.addLogEntry));
+        }
     }
 
     [TestFixture]
@@ -184,6 +282,70 @@ namespace FWO.Test
 
             Assert.That(apiConnection.Queries, Has.Count.GreaterThanOrEqualTo(1));
             Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.addLogEntry));
+        }
+
+        [Test]
+        public async Task Execute_FailedImportRaisesAlertAndStillAdjustsNames()
+        {
+            AppDataImportNoOpApiConnection apiConnection = new();
+            SimulatedGlobalConfig globalConfig = new() { DnsLookup = true, ModNamingConvention = "{}" };
+            ScriptedImportAppDataJob job = new(apiConnection, globalConfig, ["missing.json"]);
+
+            await job.Execute(null!);
+
+            Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.addLogEntry));
+            Assert.That(apiConnection.Queries, Does.Contain(ModellingQueries.getAllAppServers));
+        }
+
+        [Test]
+        public async Task Execute_NameAdjustmentFailureRaisesAlert()
+        {
+            FailingAdjustmentApiConnection apiConnection = new();
+            SimulatedGlobalConfig globalConfig = new() { DnsLookup = true, ModNamingConvention = "{}" };
+            ScriptedImportAppDataJob job = new(apiConnection, globalConfig, []);
+
+            await job.Execute(null!);
+
+            Assert.That(apiConnection.Queries, Does.Contain(ModellingQueries.getAllAppServers));
+            Assert.That(apiConnection.Queries, Does.Contain(MonitorQueries.addLogEntry));
+        }
+
+        [Test]
+        public async Task Execute_CancellationDuringNameAdjustmentStopsWithoutAlert()
+        {
+            using CancellationTokenSource cancellationTokenSource = new();
+            FailingAdjustmentApiConnection apiConnection = new(cancellationTokenSource);
+            SimulatedGlobalConfig globalConfig = new() { DnsLookup = true, ModNamingConvention = "{}" };
+            ScriptedImportAppDataJob job = new(apiConnection, globalConfig, []);
+
+            await job.Execute(null!, cancellationTokenSource.Token);
+
+            Assert.That(apiConnection.Queries, Does.Contain(ModellingQueries.getAllAppServers));
+            Assert.That(apiConnection.Queries, Does.Not.Contain(MonitorQueries.addLogEntry));
+        }
+
+        private sealed class ScriptedImportAppDataJob(FWO.Api.Client.ApiConnection apiConnection,
+            SimulatedGlobalConfig config, List<string> failures) : ImportAppDataJob(apiConnection, config)
+        {
+            protected override Task<List<string>> RunConfiguredImport(CancellationToken cancellationToken) =>
+                Task.FromResult(failures);
+        }
+
+        private sealed class FailingAdjustmentApiConnection(CancellationTokenSource? cancellationTokenSource = null)
+            : JobTestApiConnectionBase
+        {
+            protected override Task<QueryResponseType> HandleQueryAsync<QueryResponseType>(string query, object? variables,
+                string? operationName, FWO.Api.Client.QueryChunkingOptions? chunkingOptions)
+            {
+                if (query == ModellingQueries.getAllAppServers)
+                {
+                    cancellationTokenSource?.Cancel();
+                    throw cancellationTokenSource == null
+                        ? new InvalidOperationException("name adjustment failed")
+                        : new OperationCanceledException(cancellationTokenSource.Token);
+                }
+                return ReturnEmptyOrDefault<QueryResponseType>();
+            }
         }
     }
 

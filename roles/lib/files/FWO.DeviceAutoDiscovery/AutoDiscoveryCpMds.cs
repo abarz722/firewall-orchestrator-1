@@ -17,6 +17,8 @@ namespace FWO.DeviceAutoDiscovery
 
         public AutoDiscoveryCpMds(Management mgm, ApiConnection apiConn, bool checkCertificates) : base(mgm, apiConn, checkCertificates) { }
 
+        protected virtual CheckPointClient CreateCheckPointClient(Management management) => new(management, CheckCertificates);
+
 
         override public async Task<List<Management>> Run(CancellationToken cancellationToken = default)
         {
@@ -139,7 +141,7 @@ namespace FWO.DeviceAutoDiscovery
 
         private async Task<(string, CheckPointClient)> LoginCp(Management mgm)
         {
-            CheckPointClient restClientCP = new(mgm, CheckCertificates);
+            CheckPointClient restClientCP = CreateCheckPointClient(mgm);
             return (await LoginCp(mgm, restClientCP), restClientCP);
         }
         private async Task<string> LoginCp(Management mgm, CheckPointClient restClientCP)

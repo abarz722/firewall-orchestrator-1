@@ -35,6 +35,10 @@ namespace FWO.Middleware.Server.Jobs
             this.globalConfig = globalConfig;
         }
 
+        /// <summary>Creates the discovery handler for a management.</summary>
+        protected virtual AutoDiscoveryBase CreateDiscovery(Management management) =>
+            new(management, apiConnection, globalConfig.ImportCheckCertificates);
+
         /// <inheritdoc />
         public async ValueTask Execute(IJobExecutionContext context, CancellationToken cancellationToken = default)
         {
@@ -47,7 +51,7 @@ namespace FWO.Middleware.Server.Jobs
                     cancellationToken.ThrowIfCancellationRequested();
                     try
                     {
-                        AutoDiscoveryBase autodiscovery = new(superManagement, apiConnection, globalConfig.ImportCheckCertificates);
+                        AutoDiscoveryBase autodiscovery = CreateDiscovery(superManagement);
 
                         List<Management> diffList = await autodiscovery.Run(cancellationToken);
                         List<ActionItem> actions = autodiscovery.ConvertToActions(diffList);
